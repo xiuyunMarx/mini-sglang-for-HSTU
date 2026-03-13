@@ -100,7 +100,14 @@ class LinearOProj(_LinearTPImpl):
         super().__init__(full_isize, full_osize, local_isize, local_osize, has_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = F.linear(x, self.weight, self.bias)
+        if self.weight.device != x.device:
+            weight = self.weight.to(x.device)
+            bias = self.bias.to(x.device) if self.bias is not None else None
+        else:
+            weight = self.weight
+            bias = self.bias
+        y = F.linear(x, weight, bias)
+        # y = F.linear(x, self.weight, self.bias)
         if self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y

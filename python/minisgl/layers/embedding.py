@@ -26,13 +26,12 @@ class VocabParallelEmbedding(BaseOP):
         start_idx = self.num_embeddings_tp * tp_rank
         finish_idx = min(start_idx + self.num_embeddings_tp, num_embeddings)
         self.vocab_range = (start_idx, finish_idx - start_idx)
-        self.weight = torch.empty(self.num_embeddings_tp, embedding_dim)
+        self.weight = torch.empty(self.num_embeddings_tp, embedding_dim, device="cuda", dtype=torch.float16)
         self._comm = DistributedCommunicator()
 
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from minisgl.kernel import indexing
-
         y = indexing(
             weights=self.weight,
             indices=x,

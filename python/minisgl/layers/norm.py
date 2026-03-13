@@ -10,7 +10,7 @@ class RMSNorm(BaseOP):
         from flashinfer import rmsnorm
 
         self.eps = eps
-        self.weight = torch.empty(size)
+        self.weight = torch.empty(size, device="cuda", dtype=torch.float16)
         self.rmsnorm = rmsnorm
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -25,7 +25,7 @@ class RMSNormFused(BaseOP):
         from flashinfer import fused_add_rmsnorm, rmsnorm
 
         self.eps = eps
-        self.weight = torch.empty(size)
+        self.weight = torch.empty(size, device="cuda", dtype=torch.float16)
         self.rmsnorm = rmsnorm
         self.fused_add_rmsnorm = fused_add_rmsnorm
 

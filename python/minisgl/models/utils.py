@@ -17,10 +17,10 @@ from minisgl.layers import (
 )
 from minisgl.models import ModelConfig
 from minisgl.utils import nvtx_annotate
-
+from .hstu_attn import HSTUAttnModule
 if TYPE_CHECKING:
     import torch
-
+import torch
 
 class GatedMLP(BaseOP):
     def __init__(self, config: ModelConfig):
@@ -122,5 +122,90 @@ class RopeAttn(BaseOP):
         o = self.attn.forward(qkv)
         return self.o_proj.forward(o)
 
+class HSTUAttn(BaseOP):
+    def __init__(
+        self,
+        config: ModelConfig,
+        layer_id: int,
+        *,
+        has_attn_bias: bool = False,
+        has_qk_norm: bool = False,
+    ):  
+        dtype = torch.float16
+        self.dtype = dtype
+        device = torch.device("cuda")
+        
+        self._embedding_dim = config.hidden_size
+        self._num_heads = self._embedding_dim // config.head_dim
+        self._linear_dim_per_head = config.head_dim
+        self._attention_dim_per_head = config.head_dim
+        self._split_arg_list = [
+            self._linear_dim_per_head * self._num_heads,
+            self._linear_dim_per_head * self._num_heads,
+            self._attention_dim_per_head * self._num_heads,
+            self._attention_dim_per_head * self._num_heads,
+        ]
+        self.hstu_attn = HSTUAttnModule(config.num_qo_heads, config.head_dim)
+        self.o_proj = LinearOProj(
+            config.head_dim * config.num_qo_heads,
+            config.hidden_size,
+            has_bias=False,
+        )
+        self._input_layernorm_weight = torch.nn.Parameter(
+            torch.ones(self._embedding_dim, dtype=dtype, device=device),
+            requires_grad=False,
+        )
+        self._input_layernorm_bias = torch.nn.Parameter(
+            torch.zeros(self._embedding_dim, dtype=dtype, device=device),
+            requires_grad=False,
+        )
+        self._eps:float = config.rms_norm_eps
+        # linear_uvqk
+        self._linear_uvqk = torch.nn.Linear(
+            self._embedding_dim,
+            (self._linear_dim_per_head * 2 + self._attention_dim_per_head * 2) * self._num_heads,
+            bias=True,
+            dtype=dtype,
+            device=device,
+        )
+        for param in self._linear_uvqk.parameters():
+            param.requires_grad = False
+            param.copy_(torch.empty_like(param).uniform_(-0.5, 0.5))
+        self._linear_uvqk_weight = self._linear_uvqk.weight.T.contiguous()
+        
+    def uvqk_addmm_impl(self, input_data, num_tokens):
+        silu_output_data = self._linear_uvqk(input_data)
+        torch.nn.functional.silu(silu_output_data, inplace=True)
+        return silu_output_data
+    
+    @nvtx_annotate("HSTU_MHA")
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        layer_input = x
+        num_tokens = layer_input.shape[0]
+        normed_input = torch.nn.functional.layer_norm(
+            x,
+            normalized_shape=[self._embedding_dim],
+            weight=self._input_layernorm_weight,
+            bias=self._input_layernorm_bias,
+            eps=self._eps,
+        )
+        mixed_uvqk = self.uvqk_addmm_impl(normed_input, num_tokens)
+        (user, value, query, key) = torch.split(
+            mixed_uvqk,
+            self._split_arg_list,
+            dim=-1,
+        )
+        value = value.view(-1, self._num_heads, self._linear_dim_per_head)
+        query = query.view(-1, self._num_heads, self._attention_dim_per_head)
+        key = key.view(-1, self._num_heads, self._attention_dim_per_head)
+        
+        qkv = torch.cat([query, key, value], dim=-1)
+        del x
+        
+        o = self.hstu_attn.forward(query, key, value)
+        o = o.view(-1, self._num_heads * self._attention_dim_per_head)
+        o = o * user
+        return self.o_proj.forward(o)
+ 
 
-__all__ = ["GatedMLP", "RopeAttn", "MoEMLP"]
+__all__ = ["GatedMLP", "RopeAttn", "MoEMLP", "HSTUAttn"]
