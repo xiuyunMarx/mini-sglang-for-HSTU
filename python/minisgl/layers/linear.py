@@ -25,8 +25,9 @@ class _LinearTPImpl(BaseOP):
         self.full_output_size = full_osize
         self.local_input_size = local_isize
         self.local_output_size = local_osize
-        self.weight = torch.empty(local_osize, local_isize)
-        self.bias = torch.empty(local_osize) if has_bias else None
+        self.weight = torch.empty(local_osize, local_isize, device="cuda", dtype=torch.float16)
+        torch.nn.init.xavier_uniform_(self.weight)
+        self.bias = torch.zeros(local_osize, device="cuda", dtype=torch.float16) if has_bias else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.weight, self.bias)

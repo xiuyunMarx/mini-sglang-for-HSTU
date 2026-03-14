@@ -15,6 +15,7 @@ from minisgl.layers import (
     gelu_and_mul,
     silu_and_mul,
 )
+from minisgl.core import get_global_ctx
 from minisgl.models import ModelConfig
 from minisgl.utils import nvtx_annotate
 from .hstu_attn import HSTUAttnModule
@@ -155,6 +156,7 @@ class HSTUAttn(BaseOP):
             torch.ones(self._embedding_dim, dtype=dtype, device=device),
             requires_grad=False,
         )
+        self.layer_id = layer_id
         self._input_layernorm_bias = torch.nn.Parameter(
             torch.zeros(self._embedding_dim, dtype=dtype, device=device),
             requires_grad=False,
@@ -197,8 +199,36 @@ class HSTUAttn(BaseOP):
         )
         
         del x
+
+        # Use repository KV-cache attention backend when a global batch context exists.
+        # Fallback to the local HSTU attention module for standalone/unit tests.
+        can_use_kvcache = False
+        try:
+            ctx = get_global_ctx()
+            _ = ctx.batch
+            _ = ctx.attn_backend
+            can_use_kvcache = True
+        except AssertionError:
+            can_use_kvcache = False
         
-        if layer_input.dim() == 3:
+        if can_use_kvcache:
+            if layer_input.dim() == 3:
+                bsz, seqlen, _ = layer_input.shape
+                query = query.view(-1, self._num_heads, self._attention_dim_per_head)
+                key = key.view(-1, self._num_heads * self._attention_dim_per_head)
+                value = value.view(-1, self._num_heads * self._linear_dim_per_head)
+                o = ctx.attn_backend.forward(query, key, value, self.layer_id, ctx.batch)
+                if o.dim() == 3:
+                    o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
+                o = o.view(bsz, seqlen, self._num_heads * self._attention_dim_per_head)
+            else:
+                query = query.view(-1, self._num_heads, self._attention_dim_per_head)
+                key = key.view(-1, self._num_heads * self._attention_dim_per_head)
+                value = value.view(-1, self._num_heads * self._linear_dim_per_head)
+                o = ctx.attn_backend.forward(query, key, value, self.layer_id, ctx.batch)
+                if o.dim() == 3:
+                    o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
+        elif layer_input.dim() == 3:
             B, T, _ = layer_input.shape
             value = value.view(B, T, self._num_heads, self._linear_dim_per_head)
             query = query.view(B, T, self._num_heads, self._attention_dim_per_head)
