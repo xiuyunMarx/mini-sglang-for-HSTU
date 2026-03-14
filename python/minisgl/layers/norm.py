@@ -33,6 +33,13 @@ class RMSNormFused(BaseOP):
         self, x: torch.Tensor, residual: torch.Tensor | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
-            return self.rmsnorm(x, self.weight, self.eps), x
-        self.fused_add_rmsnorm(x, residual, self.weight, self.eps)
-        return x, residual
+            original_shape = x.shape
+            x_2d = x.view(-1, x.shape[-1])
+            out = self.rmsnorm(x_2d, self.weight, self.eps)
+            return out.view(original_shape), x
+        
+        original_shape = x.shape
+        x_2d = x.view(-1, x.shape[-1])
+        residual_2d = residual.view(-1, residual.shape[-1])
+        self.fused_add_rmsnorm(x_2d, residual_2d, self.weight, self.eps)
+        return x_2d.view(original_shape), residual_2d.view(original_shape)

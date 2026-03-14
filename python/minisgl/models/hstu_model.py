@@ -115,11 +115,11 @@ if __name__ == "__main__":
     # Test the core model (which takes input_ids as argument)
     torch.set_default_dtype(torch.float16)
     model = HSTUModel(config)
-    input_ids = torch.randint(0, config.vocab_size, (1, 16), device="cuda")
-    input_ids.squeeze_(0)  # Shape: (16,)
+    input_ids = torch.randint(0, config.vocab_size, (4, 16), device="cuda")
+    # input_ids.squeeze_(0)  # Shape: (16,)
     output = model.forward(input_ids)
     print("HSTU model output shape:", output.shape)
-    assert output.shape == (16, config.hidden_size), "Output shape mismatch!"
+    assert output.shape == (4, 16, config.hidden_size), "Output shape mismatch!"
     print("HSTU model simple test passed!")
 
 __all__ = ["HSTUForCausalLM"]

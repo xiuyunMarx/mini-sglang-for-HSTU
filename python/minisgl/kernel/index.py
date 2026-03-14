@@ -35,8 +35,12 @@ def indexing(
     output: torch.Tensor | None = None,
     vocab_range: Tuple[int, int] | None = None,  # (start, length)
 ) -> torch.Tensor:
+    original_shape = indices.shape
+    indices_1d = indices.view(-1)
     if output is None:
-        output = weights.new_empty(indices.shape[0], weights.shape[1])
+        output_1d = weights.new_empty(indices_1d.shape[0], weights.shape[1])
+    else:
+        output_1d = output.view(-1, weights.shape[1])
 
     element_size = weights.shape[1] * weights.element_size()
     if element_size % 2048 == 0:
@@ -46,5 +50,9 @@ def indexing(
     else:
         num_splits = 1
     module = _jit_index_module(element_size, num_splits=num_splits)
-    module.launch(weights, indices, output, vocab_range)
+    module.launch(weights, indices_1d, output_1d, vocab_range)
+    
+    if output is None:
+        output = output_1d.view(*original_shape, weights.shape[1])
+    
     return output

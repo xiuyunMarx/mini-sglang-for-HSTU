@@ -181,7 +181,7 @@ class HSTUAttn(BaseOP):
     @nvtx_annotate("HSTU_MHA")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         layer_input = x
-        num_tokens = layer_input.shape[0]
+        num_tokens = layer_input.shape[0] if x.dim() == 2 else layer_input.shape[0] * layer_input.shape[1]
         normed_input = torch.nn.functional.layer_norm(
             x,
             normalized_shape=[self._embedding_dim],
@@ -195,15 +195,26 @@ class HSTUAttn(BaseOP):
             self._split_arg_list,
             dim=-1,
         )
-        value = value.view(-1, self._num_heads, self._linear_dim_per_head)
-        query = query.view(-1, self._num_heads, self._attention_dim_per_head)
-        key = key.view(-1, self._num_heads, self._attention_dim_per_head)
         
-        qkv = torch.cat([query, key, value], dim=-1)
         del x
         
-        o = self.hstu_attn.forward(query, key, value)
-        o = o.view(-1, self._num_heads * self._attention_dim_per_head)
+        if layer_input.dim() == 3:
+            B, T, _ = layer_input.shape
+            value = value.view(B, T, self._num_heads, self._linear_dim_per_head)
+            query = query.view(B, T, self._num_heads, self._attention_dim_per_head)
+            key = key.view(B, T, self._num_heads, self._attention_dim_per_head)
+            
+            o = self.hstu_attn.forward(query, key, value)
+            
+            o = o.reshape(B, T, self._num_heads * self._attention_dim_per_head)
+        else:
+            value = value.view(-1, self._num_heads, self._linear_dim_per_head)
+            query = query.view(-1, self._num_heads, self._attention_dim_per_head)
+            key = key.view(-1, self._num_heads, self._attention_dim_per_head)
+            
+            o = self.hstu_attn.forward(query, key, value)
+            o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
+            
         o = o * user
         return self.o_proj.forward(o)
  
