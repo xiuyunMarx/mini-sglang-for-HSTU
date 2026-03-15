@@ -23,7 +23,7 @@ def get_DLRM_model():
         num_kv_heads=4,
         head_dim=256,
         hidden_size=1024,
-        vocab_size=100000,
+        vocab_size=1000000,
         intermediate_size=3072,
         rms_norm_eps=1e-6,
         rotary_config=rotary_config,
@@ -67,6 +67,15 @@ def test_DLRM_model():
     for i in range(0, max_num_users, batch_size):
         user_batches.append(torch.arange(i, min(i + batch_size, max_num_users), dtype=torch.int32))
 
+    # Optional shared candidate set for candidate-only ranking.
+    candidate_k = 1000
+    shared_candidate_ids = torch.randint(
+        0,
+        model.config.vocab_size,
+        (candidate_k,),
+        dtype=torch.int64,
+    )
+
     start_time = time.perf_counter_ns()
     for idx in range(0, 64):
         user_ids = user_batches[(idx) % len(user_batches)]
@@ -91,13 +100,35 @@ def test_DLRM_model():
         assert len(batch_lens) == 1, "All users in the same batch must have equal history length"
         input_ids = torch.stack(batch_histories, dim=0)
 
-        logits = model.score_users_once(user_ids, input_ids)
-        current_len = input_ids.size(1)
-        print(
-            f"Iter {idx:02d} | user_ids {user_ids.tolist()} | history_len={current_len} | logits={logits.shape}"
+        # Full-vocab next-item ranking scores: [B, vocab_size].
+        logits = model.rank_next_items_prefill(user_ids, input_ids)
+
+        # Candidate-only ranking scores: [B, candidate_k].
+        candidate_scores = model.rank_next_items_prefill(
+            user_ids,
+            input_ids,
+            candidate_ids=shared_candidate_ids,
         )
+
+        # Extract top-k from full-vocab ranking.
+        topk = 10
+        rank_scores, rank_item_ids = torch.topk(logits, k=topk, dim=-1)
+
+        # Extract top-k from candidate-only ranking and map back to item ids.
+        cand_rank_scores, cand_rank_pos = torch.topk(candidate_scores, k=topk, dim=-1)
+        cand_rank_pos = cand_rank_pos.cpu()
+        cand_rank_item_ids = shared_candidate_ids[cand_rank_pos]
+
+        current_len = input_ids.size(1)
+        if idx % 16 == 0:
+            print(
+                f"Iter {idx:02d} | users={user_ids.tolist()} | history_len={current_len} "
+                f"| full_top1={rank_item_ids[:, 0].tolist()} | cand_top1={cand_rank_item_ids[:, 0].tolist()}"
+            )
+        
         torch.cuda.synchronize()
     end_time = time.perf_counter_ns()
     total_time_ms = (end_time - start_time) / 1e6
     print(f"Total time for 64 iterations: {total_time_ms:.2f} ms")
+    
 test_DLRM_model()

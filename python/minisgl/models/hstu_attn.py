@@ -8,7 +8,8 @@ class HSTUAttnModule(nn.Module):
     q,k,v: [T, H, D] (no batch)
     Returns: out [T, H, D]
     Note: implements intra-block local attention and block-summary global attention.
-    Does NOT add block-level causal masking (only per-block causal if causal=True).
+    When causal=True, applies both per-block causal masking and block-level
+    causal masking for the global path.
     """
     def __init__(self, num_heads: int, head_dim: int):
         super().__init__()
@@ -19,7 +20,7 @@ class HSTUAttnModule(nn.Module):
         self.gate_logit = nn.Parameter(torch.zeros(num_heads))
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                block_size: int = 64, causal: bool = False) -> torch.Tensor:
+                block_size: int = 64, causal: bool = True) -> torch.Tensor:
         has_batch = q.dim() == 4
         if not has_batch:
             q = q.unsqueeze(0)
@@ -63,6 +64,13 @@ class HSTUAttnModule(nn.Module):
         # global/coarse attention: for each query token (block bq, pos t) attend to all block keys (bk)
         # scores_global[bb, bq, h, t, bk] = q_b[bb,bq,h,t] · K_blk[bb,bk,h]
         scores_global = torch.einsum('b n h t d, b k h d -> b n h t k', q_b, K_blk) * self.scale  # [B_batch, B, H, S, B]
+        if causal:
+            # Block-level causality: block b_q can only attend blocks <= b_q.
+            q_block_ids = torch.arange(B, device=device).view(1, B, 1, 1, 1)
+            k_block_ids = torch.arange(B, device=device).view(1, 1, 1, 1, B)
+            global_future_mask = k_block_ids > q_block_ids
+            scores_global = scores_global.masked_fill(global_future_mask, float('-inf'))
+
         probs_global = F.softmax(scores_global, dim=-1)
         # context_global[bb, bq, h, t, d] = sum_bk probs_global[bb,bq,h,t,bk] * V_blk[bb,bk,h,d]
         global_ctx = torch.einsum('b n h t k, b k h d -> b n h t d', probs_global, V_blk)  # [B_batch, B, H, S, D]

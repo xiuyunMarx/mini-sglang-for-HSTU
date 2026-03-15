@@ -175,7 +175,7 @@ class HSTUAttn(BaseOP):
             param.copy_(torch.empty_like(param).uniform_(-0.5, 0.5))
         self._linear_uvqk_weight = self._linear_uvqk.weight.T.contiguous()
         
-    def uvqk_addmm_impl(self, input_data, num_tokens):
+    def uvqk_addmm_impl(self, input_data):
         silu_output_data = self._linear_uvqk(input_data)
         torch.nn.functional.silu(silu_output_data, inplace=True)
         return silu_output_data
@@ -183,7 +183,6 @@ class HSTUAttn(BaseOP):
     @nvtx_annotate("HSTU_MHA")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         layer_input = x
-        num_tokens = layer_input.shape[0] if x.dim() == 2 else layer_input.shape[0] * layer_input.shape[1]
         normed_input = torch.nn.functional.layer_norm(
             x,
             normalized_shape=[self._embedding_dim],
@@ -191,60 +190,71 @@ class HSTUAttn(BaseOP):
             bias=self._input_layernorm_bias,
             eps=self._eps,
         )
-        mixed_uvqk = self.uvqk_addmm_impl(normed_input, num_tokens)
+        mixed_uvqk = self.uvqk_addmm_impl(normed_input)
         (user, value, query, key) = torch.split(
             mixed_uvqk,
             self._split_arg_list,
             dim=-1,
         )
-        
+
         del x
 
-        # Use repository KV-cache attention backend when a global batch context exists.
-        # Fallback to the local HSTU attention module for standalone/unit tests.
-        can_use_kvcache = False
+        can_use_backend = False
         try:
             ctx = get_global_ctx()
             _ = ctx.batch
             _ = ctx.attn_backend
-            can_use_kvcache = True
+            can_use_backend = True
         except AssertionError:
-            can_use_kvcache = False
-        
-        if can_use_kvcache:
+            can_use_backend = False
+
+        if can_use_backend:
             if layer_input.dim() == 3:
-                bsz, seqlen, _ = layer_input.shape
+                B, T, _ = layer_input.shape
                 query = query.view(-1, self._num_heads, self._attention_dim_per_head)
-                key = key.view(-1, self._num_heads * self._attention_dim_per_head)
-                value = value.view(-1, self._num_heads * self._linear_dim_per_head)
+                key = key.view(-1, self._num_heads, self._attention_dim_per_head)
+                value = value.view(-1, self._num_heads, self._linear_dim_per_head)
                 o = ctx.attn_backend.forward(query, key, value, self.layer_id, ctx.batch)
-                if o.dim() == 3:
-                    o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
-                o = o.view(bsz, seqlen, self._num_heads * self._attention_dim_per_head)
+                o = o.reshape(B, T, self._num_heads * self._attention_dim_per_head)
             else:
                 query = query.view(-1, self._num_heads, self._attention_dim_per_head)
-                key = key.view(-1, self._num_heads * self._attention_dim_per_head)
-                value = value.view(-1, self._num_heads * self._linear_dim_per_head)
+                key = key.view(-1, self._num_heads, self._attention_dim_per_head)
+                value = value.view(-1, self._num_heads, self._linear_dim_per_head)
                 o = ctx.attn_backend.forward(query, key, value, self.layer_id, ctx.batch)
-                if o.dim() == 3:
-                    o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
+                o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
         elif layer_input.dim() == 3:
             B, T, _ = layer_input.shape
             value = value.view(B, T, self._num_heads, self._linear_dim_per_head)
             query = query.view(B, T, self._num_heads, self._attention_dim_per_head)
             key = key.view(B, T, self._num_heads, self._attention_dim_per_head)
-            
+
             o = self.hstu_attn.forward(query, key, value)
-            
+
             o = o.reshape(B, T, self._num_heads * self._attention_dim_per_head)
         else:
-            value = value.view(-1, self._num_heads, self._linear_dim_per_head)
-            query = query.view(-1, self._num_heads, self._attention_dim_per_head)
-            key = key.view(-1, self._num_heads, self._attention_dim_per_head)
-            
-            o = self.hstu_attn.forward(query, key, value)
-            o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
-            
+            bs = 1
+            try:
+                bs = int(get_global_ctx().batch.size)
+            except AssertionError:
+                bs = 1
+
+            num_tokens = query.size(0)
+            if bs > 1 and num_tokens % bs == 0:
+                T = num_tokens // bs
+                value = value.view(bs, T, self._num_heads, self._linear_dim_per_head)
+                query = query.view(bs, T, self._num_heads, self._attention_dim_per_head)
+                key = key.view(bs, T, self._num_heads, self._attention_dim_per_head)
+                o = self.hstu_attn.forward(query, key, value)
+
+                o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
+            else:
+                value = value.view(-1, self._num_heads, self._linear_dim_per_head)
+                query = query.view(-1, self._num_heads, self._attention_dim_per_head)
+                key = key.view(-1, self._num_heads, self._attention_dim_per_head)
+
+                o = self.hstu_attn.forward(query, key, value)
+                o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
+
         o = o * user
         return self.o_proj.forward(o)
  

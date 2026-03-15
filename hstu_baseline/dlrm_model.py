@@ -25,7 +25,7 @@ class DLRMModel:
         model_config: ModelConfig,
         dlrm_config: DLRMDatasetConfig,
         *,
-        attn_backend: str = "fi",
+        attn_backend: str = "hstu",
         dtype: torch.dtype = torch.float16,
     ):
         self.config = model_config
@@ -200,7 +200,41 @@ class DLRMModel:
 
     @torch.inference_mode()
     def score_users_once(self, user_ids: List[int] | torch.Tensor, histories: torch.Tensor) -> torch.Tensor:
-        """Convenience path: prefill from history, then decode one step greedily."""
-        prefill_logits = self.prefill_users(user_ids, histories)
-        next_tokens = prefill_logits.argmax(dim=-1).to(torch.int32)
-        return self.decode_with_user_ids(user_ids, next_tokens)
+        """Convenience path: return next-item ranking scores from history."""
+        return self.rank_next_items_prefill(user_ids, histories)
+
+    @torch.inference_mode()
+    def rank_next_items_prefill(
+        self,
+        user_ids: List[int] | torch.Tensor,
+        histories: torch.Tensor,
+        candidate_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return next-item ranking scores directly from prefill logits.
+
+        Args:
+            user_ids: List/tensor of user ids with length B.
+            histories: Tensor [B, T] (or [T] for B=1) with user histories.
+            candidate_ids: Optional candidate ids used for ranking.
+                - [K]: shared candidate set for all users
+                - [B, K]: per-user candidate set
+        Returns:
+            Ranking scores tensor:
+                - [B, vocab_size] when candidate_ids is None
+                - [B, K] when candidate_ids is provided
+        """
+        logits = self.prefill_users(user_ids, histories)
+        if candidate_ids is None:
+            return logits
+
+        if candidate_ids.dim() == 1:
+            candidate_ids = candidate_ids.unsqueeze(0).expand(logits.size(0), -1)
+        assert candidate_ids.dim() == 2, "candidate_ids must be [K] or [B, K]"
+        assert candidate_ids.size(0) == logits.size(0), (
+            "candidate_ids batch dimension must match histories batch size"
+        )
+
+        if not candidate_ids.is_cuda:
+            candidate_ids = candidate_ids.to(self.device)
+        candidate_ids = candidate_ids.to(torch.int64)
+        return torch.gather(logits, dim=1, index=candidate_ids)
