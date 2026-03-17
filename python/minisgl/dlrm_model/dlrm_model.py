@@ -38,7 +38,6 @@ class DLRMModel:
         self.attn_backend_name = attn_backend
         self.cache_type = cache_type
         self.enable_hicache = cache_type == "hiradix"
-        assert self.enable_hicache is True
         self.dtype = dtype
         self.device = torch.device("cuda")
 

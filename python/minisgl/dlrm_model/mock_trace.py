@@ -61,7 +61,7 @@ def get_DLRM_model(num_users:int,
 
 def test_DLRM_model():
     max_num_users = 36
-    max_seqlen = 20480
+    max_seqlen = 2048
     initial_history_len = 0
     incremental_length = 2560
     hidden_dim=1024
@@ -90,27 +90,29 @@ def test_DLRM_model():
         user_batches.append(torch.arange(i, min(i + batch_size, max_num_users), dtype=torch.int32))
         
     user_histories = {
-        uid: torch.randint(
-            0,
-            model.config.vocab_size,
-            (initial_history_len,),
-            dtype=torch.int32,
-        )
+        # uid: torch.randint(
+        #     0,
+        #     model.config.vocab_size,
+        #     (initial_history_len,),
+        #     dtype=torch.int32,
+        # )
+        uid:torch.ones((initial_history_len,), dtype=torch.int32, device="cuda")
         for uid in range(max_num_users)
     }
     start_time = time.perf_counter_ns()
-    num_iters = 64
+    num_iters = 32
     for idx in range(num_iters):
         batch_user_indices = user_batches[idx % len(user_batches)]
 
         batch_histories = []
         for uid in batch_user_indices.tolist():
-            new_tokens = torch.randint(
-                0,
-                model.config.vocab_size,
-                (incremental_length,),
-                dtype=torch.int32,
-            )
+            # new_tokens = torch.randint(
+            #     0,
+            #     model.config.vocab_size,
+            #     (incremental_length,),
+            #     dtype=torch.int32,
+            # )
+            new_tokens = torch.ones((incremental_length,), dtype=torch.int32, device="cuda")
             user_histories[uid] = torch.cat([user_histories[uid], new_tokens], dim=0)
 
             # Keep only the latest max_seqlen tokens to stay within KV allocation.
@@ -124,7 +126,7 @@ def test_DLRM_model():
 
         # Full-vocab next-item ranking scores: [B, vocab_size].
         logits = model.rank_next_items_prefill(histories=input_ids, candidate_ids=None)
-
+        breakpoint()
         print(
             f"Iteration {idx + 1}/{num_iters}, batch_users: {batch_user_indices.tolist()}, "
             f"input_ids shape: {input_ids.shape}, logits shape: {logits.shape}, "

@@ -178,7 +178,8 @@ class HSTUAttn(BaseOP):
         )
         for param in self._linear_uvqk.parameters():
             param.requires_grad = False
-            param.copy_(torch.empty_like(param).uniform_(-0.5, 0.5))
+            weight = torch.ones(param.shape, dtype=dtype, device=device)
+            param.copy_(weight)
         self._linear_uvqk_weight = self._linear_uvqk.weight.T.contiguous()
         
     def uvqk_addmm_impl(self, input_data):

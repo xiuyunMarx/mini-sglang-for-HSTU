@@ -26,8 +26,8 @@ class VocabParallelEmbedding(BaseOP):
         start_idx = self.num_embeddings_tp * tp_rank
         finish_idx = min(start_idx + self.num_embeddings_tp, num_embeddings)
         self.vocab_range = (start_idx, finish_idx - start_idx)
-        self.weight = torch.randn(self.num_embeddings_tp, embedding_dim, device="cuda", dtype=torch.float16)
-        torch.nn.init.normal_(self.weight, mean=0.0, std=0.02)
+        self.weight = torch.ones(self.num_embeddings_tp, embedding_dim, device="cuda", dtype=torch.float16)
+        # torch.nn.init.normal_(self.weight, mean=0.0, std=0.02)
         self._comm = DistributedCommunicator()
 
     @nvtx_annotate("Embedding")
