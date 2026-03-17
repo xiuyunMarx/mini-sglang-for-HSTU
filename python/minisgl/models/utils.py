@@ -17,7 +17,8 @@ from minisgl.layers import (
 )
 from minisgl.models import ModelConfig
 from minisgl.utils import nvtx_annotate
-
+from minisgl.core import get_global_ctx
+import torch
 if TYPE_CHECKING:
     import torch
 
@@ -124,5 +125,116 @@ class RopeAttn(BaseOP):
         o = self.attn.forward(qkv)
         return self.o_proj.forward(o)
 
+class HSTUAttn(BaseOP):
+    def __init__(
+        self,
+        config: ModelConfig,
+        layer_id: int,
+        *,
+        has_attn_bias: bool = False,
+        has_qk_norm: bool = False,
+    ):  
+        if torch.get_default_dtype() != torch.float16:
+            raise ValueError("HSTUAttn currently only supports float16 dtype. Please set torch.set_default_dtype(torch.float16) before creating the model.")
+        dtype = torch.float16
+        self.dtype = dtype
+        device = torch.device("cuda")
+        
+        self._embedding_dim = config.hidden_size
+        self._num_heads = self._embedding_dim // config.head_dim
+        self._linear_dim_per_head = config.head_dim
+        self._attention_dim_per_head = config.head_dim
+        self._split_arg_list = [
+            self._linear_dim_per_head * self._num_heads,
+            self._linear_dim_per_head * self._num_heads,
+            self._attention_dim_per_head * self._num_heads,
+            self._attention_dim_per_head * self._num_heads,
+        ]
+        
+        from minisgl.attention.HSTUAttnModule import HSTUAttnModule
+        self.hstu_attn = HSTUAttnModule(config.num_qo_heads, config.head_dim)
+        self.o_proj = LinearOProj(
+            config.head_dim * config.num_qo_heads,
+            config.hidden_size,
+            has_bias=False,
+        )
+        self._input_layernorm_weight = torch.nn.Parameter(
+            torch.ones(self._embedding_dim, dtype=dtype, device=device),
+            requires_grad=False,
+        )
+        self.layer_id = layer_id
+        self._input_layernorm_bias = torch.nn.Parameter(
+            torch.zeros(self._embedding_dim, dtype=dtype, device=device),
+            requires_grad=False,
+        )
+        self._eps:float = config.rms_norm_eps
+        # linear_uvqk
+        self._linear_uvqk = torch.nn.Linear(
+            self._embedding_dim,
+            (self._linear_dim_per_head * 2 + self._attention_dim_per_head * 2) * self._num_heads,
+            bias=True,
+            dtype=dtype,
+            device=device,
+        )
+        for param in self._linear_uvqk.parameters():
+            param.requires_grad = False
+            param.copy_(torch.empty_like(param).uniform_(-0.5, 0.5))
+        self._linear_uvqk_weight = self._linear_uvqk.weight.T.contiguous()
+        
+    def uvqk_addmm_impl(self, input_data):
+        silu_output_data = self._linear_uvqk(input_data)
+        torch.nn.functional.silu(silu_output_data, inplace=True)
+        return silu_output_data
+    
+    @nvtx_annotate("HSTU_MHA")
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        layer_input = x
+        normed_input = torch.nn.functional.layer_norm(
+            x,
+            normalized_shape=[self._embedding_dim],
+            weight=self._input_layernorm_weight,
+            bias=self._input_layernorm_bias,
+            eps=self._eps,
+        )
+        mixed_uvqk = self.uvqk_addmm_impl(normed_input)
+        (user, value, query, key) = torch.split(
+            mixed_uvqk,
+            self._split_arg_list,
+            dim=-1,
+        )
 
-__all__ = ["GatedMLP", "RopeAttn", "MoEMLP"]
+        del x
+
+        can_use_backend = False
+        try:
+            ctx = get_global_ctx()
+            _ = ctx.batch
+            _ = ctx.attn_backend
+            can_use_backend = True
+        except AssertionError:
+            can_use_backend = False
+        
+        if can_use_backend is None:
+            raise RuntimeError("ctx.batch or ctx.attn_backend is not available in HSTUAttn forward.")
+        
+        if can_use_backend:
+            if layer_input.dim() == 3:
+                B, T, _ = layer_input.shape
+                query = query.view(-1, self._num_heads, self._attention_dim_per_head)
+                key = key.view(-1, self._num_heads, self._attention_dim_per_head)
+                value = value.view(-1, self._num_heads, self._linear_dim_per_head)
+                o = ctx.attn_backend.forward(query, key, value, self.layer_id, ctx.batch)
+                o = o.reshape(B, T, self._num_heads * self._attention_dim_per_head)
+            else:
+                query = query.view(-1, self._num_heads, self._attention_dim_per_head)
+                key = key.view(-1, self._num_heads, self._attention_dim_per_head)
+                value = value.view(-1, self._num_heads, self._linear_dim_per_head)
+                o = ctx.attn_backend.forward(query, key, value, self.layer_id, ctx.batch)
+                o = o.reshape(-1, self._num_heads * self._attention_dim_per_head)
+
+        o = o * user
+        return self.o_proj.forward(o)
+ 
+
+__all__ = ["GatedMLP", "RopeAttn", "MoEMLP", "HSTUAttn"]
+

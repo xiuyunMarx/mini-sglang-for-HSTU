@@ -25,8 +25,9 @@ class _LinearTPImpl(BaseOP):
         self.full_output_size = full_osize
         self.local_input_size = local_isize
         self.local_output_size = local_osize
-        self.weight = torch.empty(local_osize, local_isize)
-        self.bias = torch.empty(local_osize) if has_bias else None
+        self.weight = torch.empty(local_osize, local_isize, device="cuda", dtype=torch.float16)
+        torch.nn.init.xavier_uniform_(self.weight)
+        self.bias = torch.zeros(local_osize, device="cuda", dtype=torch.float16) if has_bias else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.weight, self.bias)
@@ -79,12 +80,12 @@ class LinearQKVMerged(_LinearTPImpl):
     ):
         tp_info = get_tp_info()
 
-        GQA_ratio = div_even(num_qo_heads, num_kv_heads)
-        local_num_kv = div_even(num_kv_heads, tp_info.size)
+        local_num_qo = div_even(num_qo_heads, tp_info.size)
+        local_num_kv = div_even(num_kv_heads, tp_info.size, allow_replicate=True)
         full_isize = hidden_size
-        full_osize = (GQA_ratio + 2) * num_kv_heads * head_dim
+        full_osize = (num_qo_heads + 2 * num_kv_heads) * head_dim
         local_isize = hidden_size
-        local_osize = (GQA_ratio + 2) * local_num_kv * head_dim
+        local_osize = (local_num_qo + 2 * local_num_kv) * head_dim
         super().__init__(full_isize, full_osize, local_isize, local_osize, has_bias)
 
 
@@ -100,7 +101,14 @@ class LinearOProj(_LinearTPImpl):
         super().__init__(full_isize, full_osize, local_isize, local_osize, has_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = F.linear(x, self.weight, self.bias)
+        if self.weight.device != x.device:
+            weight = self.weight.to(x.device)
+            bias = self.bias.to(x.device) if self.bias is not None else None
+        else:
+            weight = self.weight
+            bias = self.bias
+        y = F.linear(x, weight, bias)
+        # y = F.linear(x, self.weight, self.bias)
         if self._tp_size > 1:
             y = self._comm.all_reduce(y)
         return y

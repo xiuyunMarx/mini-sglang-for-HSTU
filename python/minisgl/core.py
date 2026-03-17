@@ -129,7 +129,11 @@ def set_global_ctx(ctx: Context):
     global _GLOBAL_CTX
     assert _GLOBAL_CTX is None, "Global context is already set"
     _GLOBAL_CTX = ctx
-
+    
+def reset_global_ctx() -> None:
+    """Clear the global context so a new one can be set (e.g. between test runs)."""
+    global _GLOBAL_CTX
+    _GLOBAL_CTX = None
 
 def get_global_ctx() -> Context:
     assert _GLOBAL_CTX is not None, "Global context is not set"

@@ -26,13 +26,13 @@ class VocabParallelEmbedding(BaseOP):
         start_idx = self.num_embeddings_tp * tp_rank
         finish_idx = min(start_idx + self.num_embeddings_tp, num_embeddings)
         self.vocab_range = (start_idx, finish_idx - start_idx)
-        self.weight = torch.empty(self.num_embeddings_tp, embedding_dim)
+        self.weight = torch.randn(self.num_embeddings_tp, embedding_dim, device="cuda", dtype=torch.float16)
+        torch.nn.init.normal_(self.weight, mean=0.0, std=0.02)
         self._comm = DistributedCommunicator()
 
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from minisgl.kernel import indexing
-
         y = indexing(
             weights=self.weight,
             indices=x,
@@ -52,7 +52,11 @@ class ParallelLMHead(VocabParallelEmbedding):
         tied_embedding: VocabParallelEmbedding | None = None,
     ):
         super().__init__(num_embeddings, embedding_dim)
-        self.bias = torch.empty(self.num_embeddings_tp) if bias else None
+        self.bias = (
+            torch.zeros(self.num_embeddings_tp, device="cuda", dtype=torch.float16)
+            if bias
+            else None
+        )
         self.tied_embedding = tied_embedding
         assert (tied_embedding is not None) == tie_word_embeddings
 
@@ -105,6 +109,6 @@ class ParallelLMHead(VocabParallelEmbedding):
             return output_tensor.view(1, -1)[:, : self.num_embeddings]
 
         output_tensor = output_tensor.view((self.tp_size,) + input_shape)
-        output_tensor = output_tensor.movedim(0, -1)
+        output_tensor = output_tensor.permute(1, 0, 2).contiguous()
         output_tensor = output_tensor.reshape(input_shape[:1] + (self.tp_size * input_shape[1],))
         return output_tensor[:, : self.num_embeddings]

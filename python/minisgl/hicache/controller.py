@@ -164,6 +164,7 @@ class HiCacheController(HiCacheTransferMixin):
     def start_load(self) -> None:
         if not self.load_queue:
             return self.cuda_pool.set_hicache_counter(None)
+        handles = [tx.handle for tx in self.load_queue]
         self.ring_index = (self.ring_index + 1) % RING_SIZE
         counter = self.counter_ring_buffer[self.ring_index]
         self.cuda_pool.set_hicache_counter(counter)
@@ -183,7 +184,7 @@ class HiCacheController(HiCacheTransferMixin):
         cuda_indices.record_stream(self.load_stream)
         self.load_queue.clear()
         ack_id = self._allocate_ack_id()
-        self.ack_load_queue.append(Ack(ack_id, [], num_tokens, counter.start_event, finish_event))
+        self.ack_load_queue.append(Ack(ack_id, handles, num_tokens, counter.start_event, finish_event))
         logger.info_rank0(f"HiCache Load  [{ack_id}]: {num_tokens:>5} tokens")
 
     def start_write(self) -> None:
@@ -210,14 +211,17 @@ class HiCacheController(HiCacheTransferMixin):
         self.ack_write_queue.append(Ack(ack_id, handles, num_tokens, start_event, finish_event))
         logger.info_rank0(f"HiCache Write [{ack_id}]: {num_tokens:>5} tokens")
 
-    def refresh(self, tp_cpu_group: torch.distributed.ProcessGroup) -> None:
-        # NOTE: load has no side-effect (only logging), so no need to sync
+    def refresh(self, tp_cpu_group: torch.distributed.ProcessGroup | None = None) -> None:
+        # Unlock handles after load completes so those nodes become evictable again.
         finish_count = 0
         for ack in self.ack_load_queue:
             if not ack.finish_event.query():
                 break
             finish_count += 1
             self._log_transaction(ack, "Load ")
+        for ack in self.ack_load_queue[:finish_count]:
+            for handle in ack.handles:
+                self.hiradix_cache.lock_handle(handle, unlock=True)
         self.ack_load_queue = self.ack_load_queue[finish_count:]
 
         finish_count = 0
@@ -227,9 +231,12 @@ class HiCacheController(HiCacheTransferMixin):
             finish_count += 1
 
         # NOTE: write must synchronize to reach consensus on the finished count
-        finish_count = torch.tensor(finish_count, dtype=torch.int32, device="cpu")
-        dist.all_reduce(finish_count, op=dist.ReduceOp.MIN, group=tp_cpu_group)
-        finish_count = int(finish_count)
+        # when tensor parallel spans multiple processes. For single-process DLRM
+        # use, there is no process group to reduce across.
+        if tp_cpu_group is not None and dist.is_available() and dist.is_initialized():
+            finish_count_tensor = torch.tensor(finish_count, dtype=torch.int32, device="cpu")
+            dist.all_reduce(finish_count_tensor, op=dist.ReduceOp.MIN, group=tp_cpu_group)
+            finish_count = int(finish_count_tensor)
 
         for ack in self.ack_write_queue[:finish_count]:
             self._log_transaction(ack, "Write")
